@@ -137,6 +137,17 @@ fn prelude_runtime(
     Ok(cached)
 }
 
+/// Pinned JS handles for one host signal: how to fire it, and how to probe
+/// whether anyone is currently listening (connected, once-pending, or
+/// waiting). The probe reads the prelude's authoritative listener/waiter
+/// arrays, so it cannot drift from listener state the way a mirrored
+/// Rust-side counter updated from JS would.
+#[derive(Clone, Copy)]
+struct HostSignal {
+    fire: FnHandle,
+    has_listeners: FnHandle,
+}
+
 pub(crate) struct Vm {
     pub(crate) session: RefCell<Session>,
     pub(crate) id: u64,
@@ -147,7 +158,7 @@ pub(crate) struct Vm {
     pub(crate) templates: Rc<RefCell<crate::ui::Templates>>,
     pub(crate) colors: Rc<RefCell<crate::ui::ColorCache>>,
     pub(crate) env_cache: RefCell<Option<Rc<crate::ui::Env>>>,
-    signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
+    signals: Rc<RefCell<FxHashMap<String, HostSignal>>>,
     pub(crate) run_task: FnHandle,
     dispose_abort: FnHandle,
     disposed: Cell<bool>,
@@ -163,7 +174,7 @@ impl Drop for Vm {
 pub struct Host<'a> {
     ctx: HostCtx<'a>,
     modules: &'a Rc<RefCell<FxHashMap<String, ValHandle>>>,
-    signals: &'a Rc<RefCell<FxHashMap<String, FnHandle>>>,
+    signals: &'a Rc<RefCell<FxHashMap<String, HostSignal>>>,
     prelude_signal: FnHandle,
     prelude_script_signal: FnHandle,
     dispose_signal: ValHandle,
@@ -216,12 +227,28 @@ impl<'a> Host<'a> {
             .ctx
             .obj_get_str(pair, "fire")
             .ok_or_else(|| JsError::runtime("prelude signal fire missing"))?;
+        let probe_val = self
+            .ctx
+            .obj_get_str(pair, "hasListeners")
+            .ok_or_else(|| JsError::runtime("prelude signal hasListeners missing"))?;
         let fire = self
             .ctx
             .pin_fn(fire_val)
             .ok_or_else(|| JsError::runtime("prelude signal fire not callable"))?;
-        if let Some(old) = self.signals.borrow_mut().insert(name.to_owned(), fire) {
-            self.ctx.unpin_fn(old);
+        let has_listeners = match self.ctx.pin_fn(probe_val) {
+            Some(handle) => handle,
+            None => {
+                self.ctx.unpin_fn(fire);
+                return Err(JsError::runtime("prelude signal hasListeners not callable"));
+            }
+        };
+        let entry = HostSignal {
+            fire,
+            has_listeners,
+        };
+        if let Some(old) = self.signals.borrow_mut().insert(name.to_owned(), entry) {
+            self.ctx.unpin_fn(old.fire);
+            self.ctx.unpin_fn(old.has_listeners);
         }
         Ok(sig)
     }
@@ -273,7 +300,7 @@ pub(crate) struct Base {
     id: u64,
     view: Option<ValHandle>,
     modules: Rc<RefCell<FxHashMap<String, ValHandle>>>,
-    signals: Rc<RefCell<FxHashMap<String, FnHandle>>>,
+    signals: Rc<RefCell<FxHashMap<String, HostSignal>>>,
     run_task: FnHandle,
     dispose_abort: FnHandle,
 }
@@ -287,7 +314,7 @@ impl Base {
         session.set_user_data(Sched::new(setup.shared, 0.0));
 
         let modules: Rc<RefCell<FxHashMap<String, ValHandle>>> = Rc::default();
-        let signals: Rc<RefCell<FxHashMap<String, FnHandle>>> = Rc::default();
+        let signals: Rc<RefCell<FxHashMap<String, HostSignal>>> = Rc::default();
 
         let ui_enabled = setup.ui;
         let nodes = setup.nodes;
@@ -499,13 +526,13 @@ impl Base {
         }
         if seen_shared.insert(Rc::as_ptr(&self.signals) as usize) {
             bytes = bytes.saturating_add(
-                RC_HEADER + std::mem::size_of::<RefCell<FxHashMap<String, FnHandle>>>(),
+                RC_HEADER + std::mem::size_of::<RefCell<FxHashMap<String, HostSignal>>>(),
             );
             if let Ok(s) = self.signals.try_borrow() {
                 bytes = bytes
                     .saturating_add(
                         s.capacity()
-                            .saturating_mul(std::mem::size_of::<(String, FnHandle)>() + 1),
+                            .saturating_mul(std::mem::size_of::<(String, HostSignal)>() + 1),
                     )
                     .saturating_add(s.keys().map(String::capacity).sum::<usize>());
             }
@@ -697,13 +724,13 @@ impl Vm {
         if !seen_shared.insert(Rc::as_ptr(&self.signals) as usize) {
             return 0;
         }
-        let mut bytes = RC_HEADER + std::mem::size_of::<RefCell<FxHashMap<String, FnHandle>>>();
+        let mut bytes = RC_HEADER + std::mem::size_of::<RefCell<FxHashMap<String, HostSignal>>>();
         if let Ok(signals) = self.signals.try_borrow() {
             bytes = bytes
                 .saturating_add(
                     signals
                         .capacity()
-                        .saturating_mul(std::mem::size_of::<(String, FnHandle)>() + 1),
+                        .saturating_mul(std::mem::size_of::<(String, HostSignal)>() + 1),
                 )
                 .saturating_add(signals.keys().map(String::capacity).sum::<usize>());
         }
@@ -722,6 +749,32 @@ impl Vm {
             .flatten()
     }
 
+    /// Probes whether host signal name currently has any listener: a
+    /// connected or once-pending listener, or a pending Wait.
+    ///
+    /// Returns None only when name was never registered as a host signal.
+    /// Any doubt (session borrowed by a reentrant call, JS error, or a
+    /// non-boolean probe result) reports Some(true) so fire falls through
+    /// to the regular path instead of silently dropping a payload that a
+    /// listener may need.
+    pub(crate) fn signal_has_listeners(&self, name: &str) -> Option<bool> {
+        let signal = self.signals.borrow().get(name).copied()?;
+        let Ok(mut session) = self.session.try_borrow_mut() else {
+            return Some(true);
+        };
+        let probed = session
+            .with_ctx(|ctx| -> Option<bool> {
+                let f = ctx.get_fn(signal.has_listeners);
+                match ctx.call_fn_val(f, Val::UNDEFINED, &[]) {
+                    Ok(v) => v.as_bool(),
+                    Err(_) => None,
+                }
+            })
+            .ok()
+            .flatten();
+        Some(probed.unwrap_or(true))
+    }
+
     /// Fires host signal `name` with `args`.
     pub(crate) fn fire(
         &self,
@@ -729,9 +782,10 @@ impl Vm {
         name: &str,
         args: &[Data],
     ) -> Result<bool, ScriptError> {
-        let Some(fire_fn) = self.signals.borrow().get(name).copied() else {
+        let Some(signal) = self.signals.borrow().get(name).copied() else {
             return Ok(false);
         };
+        let fire_fn = signal.fire;
         session
             .with_ctx(|ctx| -> Result<(), ScriptError> {
                 let f = ctx.get_fn(fire_fn);

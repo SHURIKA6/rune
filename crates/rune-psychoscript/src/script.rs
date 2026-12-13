@@ -76,7 +76,9 @@ impl Script {
     /// Compiles and starts `sources`. On failure the script still exists and renders an error card.
     pub fn with_options(name: &str, sources: Sources, options: ScriptOptions) -> Self {
         let inner = Inner::new_empty(name, sources.clone(), options);
-        let started = sources.compile().and_then(|c| inner.swap_private(c).map(|_| ()));
+        let started = sources
+            .compile()
+            .and_then(|c| inner.swap_private(c).map(|_| ()));
         if let Err(err) = started {
             inner.fail(err);
         }
@@ -189,9 +191,17 @@ impl Script {
         Ok(report)
     }
 
-    /// Fires host signal `name` with `args`.
+    /// Fires host signal `name` with `args`. Returns false without converting
+    /// any argument when the signal is unknown or has no listeners.
     pub fn fire(&self, name: &str, args: impl IntoIterator<Item = Data>) -> bool {
         let args: Vec<Data> = args.into_iter().collect();
+        let listened = self
+            .inner
+            .vm()
+            .is_some_and(|vm| vm.signal_has_listeners(name) == Some(true));
+        if !listened {
+            return false;
+        }
         let fired = self
             .inner
             .enter(None, |vm, session| vm.fire(session, name, &args));
@@ -801,3 +811,8 @@ mod router_tests;
 #[cfg(feature = "compiler")]
 #[path = "retained_tests.rs"]
 mod retained_tests;
+
+#[cfg(test)]
+#[cfg(feature = "compiler")]
+#[path = "signal_fire_tests.rs"]
+mod signal_fire_tests;

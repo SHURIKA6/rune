@@ -566,7 +566,22 @@ return {
       sig.Fire = fire;
       sig.Version = function() { return version; };
     }
-    return { signal: sig, fire };
+    // Internal probe for the Rust host: Script::fire asks this before paying
+    // to convert its arguments, so a fire nobody listens to stays cheap.
+    // Derived from the authoritative arrays, so Connect, Once, Disconnect,
+    // and settled Waits can never drift from it. A waiter whose owner task
+    // was cancelled does not count: fire would skip it anyway.
+    // Kept on this internal pair only, off sig itself, so it is not part of
+    // the script-visible signal surface.
+    function hasListeners() {
+      if (list.length > 0) return true;
+      for (let i = 0; i < waiting.length; i++) {
+        const w = waiting[i];
+        if (!w.owner || !w.owner.cancelled) return true;
+      }
+      return false;
+    }
+    return { signal: sig, fire, hasListeners };
   }
 
   function makeAsync(submit) {
