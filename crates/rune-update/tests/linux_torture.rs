@@ -116,12 +116,17 @@ fn write_ready(u: &Path, sha: &str, kind: StagedKind, payload: &str, m: StagedMe
 }
 
 fn spawn_exe_sleeper(exe: &Path, ms: u64) -> Child {
-    let mut c = Command::new(exe);
-    c.args(["--grandchild-sleep", &ms.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    c.spawn().unwrap()
+    // Parallel tests exec the shared probe binary concurrently; a spawn can
+    // transiently fail with ETXTBSY while its inode is open for writing.
+    support::retry_on_text_busy(|| {
+        let mut c = Command::new(exe);
+        c.args(["--grandchild-sleep", &ms.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        c.spawn()
+    })
+    .unwrap()
 }
 
 fn wait_timing(updates: &Path, timeout: Duration) -> serde_json::Value {
@@ -139,7 +144,7 @@ fn wait_timing(updates: &Path, timeout: Duration) -> serde_json::Value {
 }
 
 fn ver_of(bin: &Path) -> String {
-    let out = Command::new(bin).arg("--version").output().unwrap();
+    let out = support::retry_on_text_busy(|| Command::new(bin).arg("--version").output()).unwrap();
     assert!(out.status.success());
     String::from_utf8_lossy(&out.stdout).trim().to_owned()
 }
@@ -431,21 +436,25 @@ fn linux_parent_ctrl_pipe_early_drop_completes_rollback_cleanly() {
         bin_name: "rune-app".into(),
         ..LinuxApplyArgs::default()
     };
-    let mut cmd = Command::new(probe_bin());
-    cmd.args(build_linux_apply_argv(&args));
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // SAFETY: async-signal-safe dup2 in pre_exec.
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::dup2(ctrl_w, 3) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let mut sup = cmd.spawn().unwrap();
+    let argv = build_linux_apply_argv(&args);
+    let mut sup = support::retry_on_text_busy(move || {
+        let mut cmd = Command::new(probe_bin());
+        cmd.args(&argv)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // SAFETY: async-signal-safe dup2 in pre_exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::dup2(ctrl_w, 3) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        cmd.spawn()
+    })
+    .unwrap();
     // SAFETY: closing ctrl_w then ctrl_r signals POLLHUP to supervisor.
     unsafe {
         libc::close(ctrl_w);

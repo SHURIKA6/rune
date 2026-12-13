@@ -93,13 +93,15 @@ fn run_overlapped_swap(
     cfg: &LinuxUpdateConfig,
 ) {
     let pb = probe_bin();
-    let mut old_p = Command::new(&pb)
-        .args(["--grandchild-sleep", "5000"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut old_p = support::retry_on_text_busy(|| {
+        Command::new(&pb)
+            .args(["--grandchild-sleep", "5000"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+    })
+    .unwrap();
     let timeouts = Timeouts {
         exit_wait_ms: 2000,
         main_timeout_ms: 2000,
@@ -188,40 +190,59 @@ fn v1_supervisor_to_v2_child_overlapped_and_abort_eof() {
     .unwrap();
 
     let spawn_v2 = |rdir: &std::path::Path| {
-        let ((rr, rw), (wr, ww)) = (pipe_pair(), pipe_pair());
-        let mut cmd = Command::new(&child_bin);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        for k in [
-            "RUNE_UPDATE_READY_FD",
-            "RUNE_UPDATE_WAIT_FD",
-            "RUNE_UPDATE_WARMED",
-            "RUNE_UPDATE_STDERR_PIPE",
-        ] {
-            cmd.env_remove(k);
-        }
-        cmd.env("OPENCODE_UPDATE_READY_FD", "3")
-            .env("OPENCODE_UPDATE_WAIT_FD", "4")
-            .env("OPENCODE_UPDATE_WARMED", "1")
-            .env("OPENCODE_UPDATE_STDERR_PIPE", "1")
-            .env("RUNE_READY_DIR", rdir);
-        // SAFETY: async-signal-safe dup2 in pre_exec.
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::dup2(rw, 3) < 0 || libc::dup2(wr, 4) < 0 {
-                    return Err(std::io::Error::last_os_error());
+        // Fresh pipes per attempt; a failed spawn closes all four ends before
+        // the ETXTBSY retry (or the error propagates via the expect below).
+        support::retry_on_text_busy(|| {
+            let ((rr, rw), (wr, ww)) = (pipe_pair(), pipe_pair());
+            let mut cmd = Command::new(&child_bin);
+            cmd.stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            for k in [
+                "RUNE_UPDATE_READY_FD",
+                "RUNE_UPDATE_WAIT_FD",
+                "RUNE_UPDATE_WARMED",
+                "RUNE_UPDATE_STDERR_PIPE",
+            ] {
+                cmd.env_remove(k);
+            }
+            cmd.env("OPENCODE_UPDATE_READY_FD", "3")
+                .env("OPENCODE_UPDATE_WAIT_FD", "4")
+                .env("OPENCODE_UPDATE_WARMED", "1")
+                .env("OPENCODE_UPDATE_STDERR_PIPE", "1")
+                .env("RUNE_READY_DIR", rdir);
+            // SAFETY: async-signal-safe dup2 in pre_exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if libc::dup2(rw, 3) < 0 || libc::dup2(wr, 4) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            match cmd.spawn() {
+                Ok(child) => {
+                    // SAFETY: closing child's ends in parent.
+                    unsafe {
+                        libc::close(rw);
+                        libc::close(wr);
+                    }
+                    Ok((child, rr, ww))
                 }
-                Ok(())
-            });
-        }
-        let child = cmd.spawn().expect("spawn v2 child");
-        // SAFETY: closing child's ends in parent.
-        unsafe {
-            libc::close(rw);
-            libc::close(wr);
-        }
-        (child, rr, ww)
+                Err(err) => {
+                    // SAFETY: closing all pipe ends on a failed spawn so a
+                    // retry (or the caller) starts from clean state.
+                    unsafe {
+                        libc::close(rr);
+                        libc::close(rw);
+                        libc::close(wr);
+                        libc::close(ww);
+                    }
+                    Err(err)
+                }
+            }
+        })
+        .expect("spawn v2 child")
     };
 
     // Case 1: Full v1 ('M' -> 'G' -> 'R') happy path using ONLY OPENCODE_UPDATE_* env vars.
@@ -986,10 +1007,12 @@ fn linux_unpacked_tar_zst_relative_symlinks_delta_progress_and_overlapped_swap()
         fs::read_link(live.join("lib/libfoo.so.1")).unwrap(),
         PathBuf::from("libfoo.so.1.2.4")
     );
-    let out = Command::new(live.join("bin/acme-app"))
-        .arg("--version")
-        .output()
-        .unwrap();
+    let out = support::retry_on_text_busy(|| {
+        Command::new(live.join("bin/acme-app"))
+            .arg("--version")
+            .output()
+    })
+    .unwrap();
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
         "acme-app 3.0.0 (dev)"
